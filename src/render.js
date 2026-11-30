@@ -1,7 +1,9 @@
-import { needsArbitraryPrecision } from './store.js';
 import { store } from './store.js';
 import { buildColoringSettings, LUT_SIZE } from './coloring.js';
 import { buildFragmentShader, buildDFFragmentShader } from './kernel/shader.js';
+import { perturbationSupported, PERTURBATION_MAX_VIEW_SIZE } from './kernel/fragments/cpu/perturbation.js';
+import { referenceOrbitDigits } from './kernel/referenceOrbit.js';
+import { requiredDapDigits, subPixelsAcross } from './precision.js';
 
 // Splits a float64 into two float32s whose sum reproduces it to ~48 mantissa bits.
 // hi is the correctly rounded float32 head; x - hi is exact in float64 (Sterbenz).
@@ -197,6 +199,80 @@ function renderGPU(settings) {
   store.dispatch({ type: 'renderStatus/done',     payload: { elapsed } });
 }
 
+// ─── Perturbation reference orbit ────────────────────────────────────────────
+
+let referenceWorker = null;
+let orbitCache = null;     // { key, orbit }
+let orbitPending = false;
+let perturbGlitches = 0;   // accumulated across a full render pass (all strides)
+let perturbRebases = 0;
+
+export function shouldPerturb(settings) {
+  const { engine, fractal, viewport } = settings;
+  return engine.processor === 'cpu'
+      && engine.usePerturbation
+      && perturbationSupported(fractal)
+      && parseFloat(viewport.size) <= PERTURBATION_MAX_VIEW_SIZE;
+}
+
+// The orbit depends only on the reference point, the iteration rule, and the number
+// of digits it was computed to — not on canvas size, AA or coloring. Resizing the
+// window and recoloring therefore reuse it, and so does zooming, until the depth
+// crosses into the next 16-digit band. That is a very different lifetime from
+// tileCache and the reason this has its own cache.
+function referenceOrbitKey(settings) {
+  const { viewport, fractal, iteration, engine } = settings;
+  return JSON.stringify([
+    viewport.center.re, viewport.center.im,
+    fractal.formula, fractal.iterStyle, fractal.expType, fractal.params,
+    iteration.maxIter, iteration.escapeRadius,
+    referenceOrbitDigits(engine.dapPrecision),
+  ]);
+}
+
+function ensureReferenceOrbit(settings) {
+  const key = referenceOrbitKey(settings);
+  if (orbitCache && orbitCache.key === key) return Promise.resolve(orbitCache.orbit);
+
+  // Any in-flight orbit belongs to a superseded render; terminate to cancel it,
+  // the same way the iterate pool is recreated on each full render.
+  if (orbitPending && referenceWorker) {
+    referenceWorker.terminate();
+    referenceWorker = null;
+  }
+  if (!referenceWorker) {
+    referenceWorker = new Worker(new URL('./workers/reference.worker.js', import.meta.url), { type: 'module' });
+  }
+
+  const { viewport, fractal, iteration, engine } = settings;
+  const worker = referenceWorker;
+  orbitPending = true;
+
+  return new Promise((resolve, reject) => {
+    worker.onmessage = ({ data }) => {
+      orbitPending = false;
+      if (data.type === 'error') {
+        reject(new Error(data.payload.message));
+        return;
+      }
+      orbitCache = { key, orbit: data.payload };
+      resolve(data.payload);
+    };
+
+    worker.postMessage({
+      payload: {
+        centerRe: viewport.center.re,
+        centerIm: viewport.center.im,
+        iterStyle: fractal.iterStyle,
+        params: fractal.params,
+        maxIter: iteration.maxIter,
+        escapeRadius: iteration.escapeRadius,
+        dapPrecision: engine.dapPrecision,
+      },
+    });
+  });
+}
+
 // Broadcast a message to every worker in the pool (e.g. settings updates).
 function postAll(msg) {
   for (let worker of workerPool) {
@@ -301,10 +377,18 @@ export function render(settings) {
   store.dispatch({ type: 'canvas/setDim', payload: canvas });
   settings = { ...settings, canvas };
 
-  const { engine, viewport } = settings;
-
-  if (needsArbitraryPrecision(viewport, engine) && engine.usePerturbation) {
-    // create reference orbit
+  // DAP precision is derived, not chosen: it tracks zoom depth so the arbitrary
+  // precision path carries exactly the digits this view needs and no more. Doing it
+  // here covers every route into a render, including viewports loaded from outside
+  // the zoom actions. Dispatching also refreshes the shared dapCtx that the viewport
+  // reducers use for the NEXT zoom step, and the readout in the Zoom panel.
+  const digits = requiredDapDigits(
+    parseFloat(settings.viewport.size),
+    subPixelsAcross(canvas.width, settings.render.antiAliasing),
+  );
+  if (digits !== settings.engine.dapPrecision) {
+    store.dispatch({ type: 'engine/setDapPrecision', payload: digits });
+    settings = { ...settings, engine: { ...settings.engine, dapPrecision: digits } };
   }
 
   if (settings.engine.processor === 'gpu') {
@@ -362,7 +446,28 @@ async function renderCPU(settings, id) {
     }
   }
 
-  postAll({ type: 'settings', payload: settings });
+  // Perturbation needs its reference orbit before any tile can be iterated. This is
+  // the only await between renderID assignment and dispatch, so re-check for a newer
+  // render before continuing.
+  let referenceOrbit = null;
+  if (shouldPerturb(settings)) {
+    try {
+      referenceOrbit = await ensureReferenceOrbit(settings);
+    } catch (err) {
+      console.warn(`[render] reference orbit failed (${err.message}); falling back to direct iteration`);
+    }
+    if (id !== renderID) return;
+    if (referenceOrbit?.escaped) {
+      console.warn(
+        `[render] reference orbit escaped at iteration ${referenceOrbit.length - 1} of ${settings.iteration.maxIter}; ` +
+        `pixels outliving it will be counted as glitches`
+      );
+    }
+  }
+
+  perturbGlitches = 0;
+  perturbRebases = 0;
+  postAll({ type: 'settings', payload: referenceOrbit ? { ...settings, referenceOrbit } : settings });
   colorizeWorker.postMessage({ type: 'settings', payload: coloringPayload });
 
   // Initialize pending cache — may fail if AA is high and buffers are too large
@@ -403,6 +508,20 @@ async function renderCPU(settings, id) {
   for (let i = 0; i < effectiveStrides.length; i++) {
     if (id !== renderID) return;
     await dispatchPass(tileSets[i], settings, id, saveTileToCache);
+  }
+
+  if (referenceOrbit && perturbGlitches > 0) {
+    // Only reachable on iteration styles that cannot rebase (julia): there the delta
+    // can still outgrow its reference with no valid index to restart from.
+    console.warn(
+      `[render] perturbation: ${perturbGlitches} glitched pixels — their delta diverged from the ` +
+      `reference, so they render as interior. This style cannot rebase.`
+    );
+  }
+  if (referenceOrbit) {
+    // Rebases are normal on rebasing styles, so this is diagnostic only (hidden
+    // unless the console shows verbose messages).
+    console.debug(`[render] perturbation: ${perturbRebases} rebases, ${perturbGlitches} glitched pixels`);
   }
 }
 
@@ -464,6 +583,8 @@ function dispatchPass(tiles, settings, id, onTileSaved) {
     for (const worker of workerPool) {
       worker.onmessage = ({ data }) => {
         if (data.type === 'tileDone') {
+          perturbGlitches += data.payload.glitched || 0;
+          perturbRebases  += data.payload.rebases  || 0;
           onTileSaved?.(data.payload);
           colorizeWorker.postMessage({
             type: 'colorize',

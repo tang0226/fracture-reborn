@@ -6,6 +6,7 @@ import { fractals, paramsDataFor, defaultParamsValuesFor, defaultViewportFor } f
 import { createStore } from './lmnt.js';
 import { palettes } from './palettes.js';
 import { dapCtx, setDapPrecision } from './dap-ctx.js';
+import { MIN_DAP_DIGITS } from './precision.js';
 
 // Precision values by processor:
 //   CPU: 'float64' | 'dd' (double-double) | 'dap' (arbitrary precision)
@@ -15,7 +16,9 @@ const engine = {
     processor: 'cpu',
     precision: 'float64',
     usePerturbation: false,
-    dapPrecision: 32,
+    // Derived from zoom depth on every render (see requiredDapDigits); this is only
+    // the starting value for the opening view.
+    dapPrecision: MIN_DAP_DIGITS,
   },
   reducer: (state, action) => {
     const { type, payload } = action;

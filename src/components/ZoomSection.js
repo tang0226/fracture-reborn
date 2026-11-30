@@ -1,4 +1,4 @@
-import { V, bindStore } from "../lmnt.js";
+import { V, bindStore, useStyle } from "../lmnt.js";
 import { store, DEFAULT_MAX_ITER, DEFAULT_SMOOTH_ITER_PERIOD, DEFAULT_SMOOTH_ITER_PERIOD_LOG } from "../store.js";
 import { render } from "../render.js";
 
@@ -7,6 +7,19 @@ import { SelectInput } from './SelectInput.js';
 import { CheckboxInput } from './CheckboxInput.js';
 
 export function ZoomSection({}) {
+  useStyle(`
+    & .readout {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      width: 100%;
+      color: var(--panel-text-muted);
+      font-size: var(--text-base);
+    }
+    & .readout span:last-child { color: var(--panel-text); }
+  `);
+
   bindStore(store, {
     select: s => ({ viewport: s.viewport, engine: s.engine }),
     shouldUpdate: (next, prev) =>
@@ -14,6 +27,7 @@ export function ZoomSection({}) {
       next.viewport.clickZoomFactor !== prev.viewport.clickZoomFactor ||
       next.engine.processor !== prev.engine.processor ||
       next.engine.precision !== prev.engine.precision ||
+      next.engine.usePerturbation !== prev.engine.usePerturbation ||
       next.engine.dapPrecision !== prev.engine.dapPrecision,
   });
 
@@ -69,23 +83,25 @@ export function ZoomSection({}) {
           render(store.getState());
         },
       }),
-      engine.precision === 'dap' ? V(SelectInput, {
-        label: 'DAP digits',
-        value: String(engine.dapPrecision),
-        options: [
-          { value: '16',  label: '16'  },
-          { value: '24',  label: '24'  },
-          { value: '32',  label: '32'  },
-          { value: '48',  label: '48'  },
-          { value: '64',  label: '64'  },
-          { value: '96',  label: '96'  },
-          { value: '128', label: '128' },
-        ],
+      // Orthogonal to precision: perturbation decides what gets iterated (a delta
+      // from a shared reference orbit), the precision dropdown how precisely.
+      // The delta kernel is float64 and currently covers z^2 only.
+      engine.processor === 'cpu' ? V(CheckboxInput, {
+        label: 'Perturbation',
+        checked: engine.usePerturbation,
         onChange: v => {
-          store.dispatch({ type: 'engine/setDapPrecision', payload: Number(v) });
+          store.dispatch({ type: 'engine/setPerturbation', payload: v });
           render(store.getState());
         },
       }) : null,
+      // DAP digits are derived from zoom depth rather than chosen — the smallest
+      // count that still renders this view exactly — so this is a readout, not a
+      // control. It matters for perturbation too: the reference orbit and the
+      // viewport's own coordinate strings are both computed at this precision.
+      (engine.precision === 'dap' || engine.usePerturbation) ? V('div', { class: 'readout' },
+        V('span', {}, 'DAP digits'),
+        V('span', {}, `${engine.dapPrecision} (auto)`),
+      ) : null,
     );
   };
 }

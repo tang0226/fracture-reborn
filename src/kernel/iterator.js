@@ -30,6 +30,15 @@ import {
   ddSmoothingFragment,
 } from './fragments/cpu/doubleDouble.js';
 
+import {
+  perturbationSupported,
+  supportsRebasing,
+  perturbIterStyleFragment,
+  perturbStepFragment,
+  perturbRebaseFragment,
+  perturbGlitchFragment,
+} from './fragments/cpu/perturbation.js';
+
 
 export function createFloat64Iterator(settings) {
   const { formula, iterStyle, expType, params } = settings.fractal;
@@ -90,6 +99,65 @@ export function createDoubleDoubleIterator(settings) {
   return new Function('ddAdd', 'ddSub', 'ddMul', 'ddAbs', 'ddGt', src)(
     ddAdd, ddSub, ddMul, ddAbs, ddGt,
   );
+}
+
+// Perturbation version: iterates each pixel's delta from a shared reference orbit,
+// so plain float64 suffices at any zoom depth. Receives the pixel's offset from the
+// reference point rather than its absolute coordinate.
+//
+// Smoothing and orbit traps reuse the float64 fragments unchanged — the step
+// fragment reconstructs zRe/zIm, which is all those fragments reference.
+//
+// Where the iteration style allows it (see supportsRebasing) the reference index is
+// a cursor that restarts at 0 whenever the delta outgrows z, which removes glitches
+// by construction and lets the loop run the full maxIter even when the reference
+// orbit is shorter. Styles that cannot rebase keep the older behaviour: clamp the
+// loop to the stored orbit and flag suspect pixels.
+//
+// orbit is { re, im, length } from referenceOrbit.js; stats is a Uint32Array(2)
+// collecting [glitched pixels, rebases]. Throws for unsupported configurations so
+// the caller can fall back.
+export function createPerturbationIterator(settings, orbit, stats) {
+  const { formula, iterStyle, expType, params } = settings.fractal;
+  const { maxIter, escapeRadius, smoothing, orbitTraps } = settings.iteration;
+
+  if (!perturbationSupported({ formula, expType, params })) {
+    throw new Error(`perturbation kernel: ${formula} expType '${expType}' e=${params.e} not supported`);
+  }
+
+  const allTrapsSquare = orbitTraps.every(t => trapSupportsSquare[t.type]);
+  const otExpr = allTrapsSquare ? `Math.sqrt(ot)` : `ot`;
+  const rebasing = supportsRebasing(iterStyle);
+
+  // Rebasing recycles the reference, so depth is no longer capped by orbit length.
+  const loopMax = rebasing ? maxIter : Math.min(maxIter, orbit.length - 1);
+  const refRanOut = !rebasing && loopMax < maxIter;
+
+  const src = `
+    return function iterate(dcRe, dcIm, buf, idx) {
+      ${perturbIterStyleFragment({ iterStyle })}
+      let ot = Infinity;
+      let _otDist;
+      ${rebasing ? 'let _m = 0;' : 'let _glitch = false;'}
+      for (let i = 0; i < ${loopMax}; i++) {
+        ${perturbStepFragment({ rebasing })}
+        ${orbitTrapFragment({ orbitTraps, allTrapsSquare })}
+        if (_z2 > ${escapeRadius ** 2}) {
+          buf[idx] = ${smoothingFragment({ smoothing, expType, params, maxIter })};
+          buf[idx+1] = ${otExpr};
+          return;
+        }
+        ${rebasing
+          ? perturbRebaseFragment({ refLength: orbit.length })
+          : perturbGlitchFragment()}
+      }
+      ${rebasing ? '' : `if (${refRanOut ? 'true' : '_glitch'}) _stats[0]++;`}
+      buf[idx] = ${maxIter};
+      buf[idx+1] = ${otExpr};
+    }
+  `;
+
+  return new Function('_refRe', '_refIm', '_stats', src)(orbit.re, orbit.im, stats);
 }
 
 // DAP version: mirrors createFloat64Iterator but operates on DapContext numbers.

@@ -5,9 +5,14 @@ import { keys } from '../input.js';
 
 function getUseAP() {
   const { engine } = store.getState();
-  // GPU float32 DD is ~14-digit precision; float64 viewport strings are sufficient.
+  // GPU double-float is ~14-digit precision, inside what float64 viewport strings
+  // already carry, so the GPU paths never need DAP coordinate math.
   if (engine.processor === 'gpu') return false;
-  return engine.precision === 'dap' || engine.precision === 'dd';
+  // Perturbation belongs here as much as dd/dap do: its whole premise is a reference
+  // point specified far beyond float64, and that point IS the viewport centre. Zooming
+  // through the float64 branch would round the centre to ~17 digits before the
+  // reference orbit ever saw it, and no amount of orbit precision recovers that.
+  return engine.usePerturbation || engine.precision === 'dap' || engine.precision === 'dd';
 }
 
 export function ControlsCanvas() {

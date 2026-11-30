@@ -1,4 +1,4 @@
-import { createFloat64Iterator, createDAPIterator, createDoubleDoubleIterator } from '../kernel/iterator.js';
+import { createFloat64Iterator, createDAPIterator, createDoubleDoubleIterator, createPerturbationIterator } from '../kernel/iterator.js';
 import { ddAdd, ddMul } from '../kernel/fragments/cpu/doubleDouble.js';
 import { DapContext } from '../dap/dap-context.js';
 
@@ -25,7 +25,10 @@ self.onmessage = (e) => {
       } = settings);
 
       if (engine.processor === 'cpu') {
-        if (engine.precision === 'dap') {
+        // render.js only attaches a reference orbit when perturbation applies.
+        if (settings.referenceOrbit) {
+          iterateTile = setupPerturbation(settings);
+        } else if (engine.precision === 'dap') {
           iterateTile = setupDAP(settings);
         } else if (engine.precision === 'dd') {
           iterateTile = setupDoubleDouble(settings);
@@ -83,6 +86,59 @@ function setupFloat64(settings) {
     }
 
     return { buf, tile };
+  };
+}
+
+// Sets up worker output buffer and iterateTile function using perturbation.
+// Falls back to the configured precision when the kernel does not support the
+// current formula or exponent.
+function setupPerturbation(settings) {
+  try {
+    return _setupPerturbation(settings);
+  } catch (err) {
+    console.warn(`[iterate.worker] perturbation kernel unavailable (${err.message}); falling back`);
+    const { precision } = settings.engine;
+    if (precision === 'dap') return setupDAP(settings);
+    if (precision === 'dd')  return setupDoubleDouble(settings);
+    return setupFloat64(settings);
+  }
+}
+
+// The reference orbit already absorbed all the high-precision work, so each pixel
+// needs only its offset from the reference point. Those offsets are at most half a
+// viewport across, so float64 holds them exactly no matter how deep the zoom —
+// this is why perturbation has no equivalent of the DD/DAP coordinate stepping.
+function _setupPerturbation(settings) {
+  const { canvas, render, viewport, referenceOrbit } = settings;
+
+  const size = parseFloat(viewport.size);
+  const stats = new Uint32Array(2);   // [glitched pixels, rebases]
+  const iterate = createPerturbationIterator(settings, referenceOrbit, stats);
+
+  let buf = new Float64Array();
+
+  return function iterateTile(tile) {
+    const { stride } = tile;
+    const imgDataW = Math.ceil(canvas.width  / stride) * ((stride === 1 && render.antiAliasing) ? render.antiAliasing : 1);
+    const imgDataH = Math.ceil(canvas.height / stride) * ((stride === 1 && render.antiAliasing) ? render.antiAliasing : 1);
+    const halfW = imgDataW / 2;
+    const halfH = imgDataH / 2;
+    const pxSize = size / imgDataW;
+    const yDir = viewport.flipYAxis ? 1 : -1;
+
+    const l = tile.w * tile.h * 2;
+    if (buf.length !== l) buf = new Float64Array(l);
+
+    stats[0] = 0; stats[1] = 0;
+    let i = 0;
+    for (let y = tile.y; y < tile.y + tile.h; y++) {
+      for (let x = tile.x; x < tile.x + tile.w; x++) {
+        iterate((x - halfW) * pxSize, yDir * (y - halfH) * pxSize, buf, i);
+        i += 2;
+      }
+    }
+
+    return { buf, tile, glitched: stats[0], rebases: stats[1] };
   };
 }
 
