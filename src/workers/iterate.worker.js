@@ -1,5 +1,5 @@
 import { createFloat64Iterator, createDAPIterator, createDoubleDoubleIterator, createPerturbationIterator } from '../kernel/iterator.js';
-import { ddAdd, ddMul } from '../kernel/fragments/cpu/doubleDouble.js';
+import { ddAdd, ddMul, float64ToExactDecimal } from '../kernel/fragments/cpu/doubleDouble.js';
 import { DapContext } from '../dap/dap-context.js';
 
 let settings, iterateTile,
@@ -168,10 +168,11 @@ function _setupDoubleDouble(settings) {
   }
 
   // Convert a high-precision decimal string to a [hi, lo] DD pair.
-  // hi = best float64; lo = remainder computed via DAP.
+  // hi = best float64; lo = remainder computed via DAP against hi's exact value
+  // (see float64ToExactDecimal for why String(hi) is not good enough).
   function toDD(str) {
     const hi = parseFloat(str);
-    const lo = parseFloat(ctx.toString(ctx.sub(ctx.n(str), ctx.n(String(hi)))));
+    const lo = parseFloat(ctx.toString(ctx.sub(ctx.n(str), ctx.n(float64ToExactDecimal(hi)))));
     return [hi, lo];
   }
 

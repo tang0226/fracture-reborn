@@ -29,6 +29,45 @@ export function ddMul(aHi, aLo, bHi, bLo) {
   return [hi, e - (hi - p)];
 }
 
+// The exact decimal value of a float64, as a plain digit string.
+//
+// String(x) is NOT this: it gives the shortest decimal that round-trips to x, which
+// can differ from x's true binary value by up to half an ulp (~1e-17 for |x| ~ 1).
+// Splitting a coordinate into hi + lo needs lo = value - hi computed against the
+// true hi; using String(hi) instead leaves that half-ulp in lo, which caps
+// double-double coordinates at float64 accuracy and shifts the rendered location.
+//
+// Every finite float64 is M * 2^E with integer M, so for E < 0 it equals
+// M * 5^-E / 10^-E: a finite decimal that BigInt can produce exactly.
+export function float64ToExactDecimal(x) {
+  if (!Number.isFinite(x)) throw new Error(`float64ToExactDecimal: ${x} is not finite`);
+  if (x === 0) return '0';
+  const view = new DataView(new ArrayBuffer(8));
+  view.setFloat64(0, x);
+  const bits = view.getBigUint64(0);
+  const neg = (bits >> 63n) === 1n;
+  const biased = Number((bits >> 52n) & 0x7ffn);
+  const frac = bits & 0xfffffffffffffn;
+  // Subnormals have no implicit leading bit and a fixed exponent.
+  const M = biased === 0 ? frac : frac | (1n << 52n);
+  const E = (biased === 0 ? 1 : biased) - 1075;
+
+  let digits, pointPos;
+  if (E >= 0) {
+    digits = (M << BigInt(E)).toString();
+    pointPos = digits.length;
+  } else {
+    digits = (M * 5n ** BigInt(-E)).toString();
+    pointPos = digits.length + E;   // E decimal places after the point
+  }
+  let s;
+  if (pointPos <= 0) s = '0.' + '0'.repeat(-pointPos) + digits;
+  else if (pointPos >= digits.length) s = digits;
+  else s = digits.slice(0, pointPos) + '.' + digits.slice(pointPos);
+  if (s.includes('.')) s = s.replace(/\.?0+$/, '');
+  return neg ? '-' + s : s;
+}
+
 export function ddAbs(hi, lo) { return hi < 0 ? [-hi, -lo] : [hi, lo]; }
 
 export function ddGt(aHi, aLo, bHi, bLo) {
